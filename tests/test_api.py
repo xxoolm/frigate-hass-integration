@@ -14,7 +14,12 @@ from aiohttp import web
 import jwt
 import pytest
 
-from custom_components.frigate.api import FrigateApiClient, FrigateApiClientError
+from custom_components.frigate.api import (
+    AUTH_MODE_BASIC,
+    AUTH_MODE_BEARER,
+    FrigateApiClient,
+    FrigateApiClientError,
+)
 
 from . import TEST_SERVER_VERSION, start_frigate_server
 
@@ -57,6 +62,35 @@ async def test_async_get_stats(
     assert stats_in == await frigate_client.async_get_stats()
 
 
+async def test_async_get_event(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_event."""
+    event_in = {
+        "camera": "front_door",
+        "end_time": 1623643757.837382,
+        "false_positive": False,
+        "has_clip": True,
+        "has_snapshot": False,
+        "id": "1623643750.569992-64ji22",
+        "label": "person",
+        "start_time": 1623643750.569992,
+        "thumbnail": "thumbnail",
+        "data": {"top_score": 0.70703125},
+        "zones": [],
+    }
+    event_id = "1623643750.569992-64ji22"
+    event_handler = AsyncMock(return_value=web.json_response(event_in))
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.get(f"/api/events/{event_id}", event_handler)]
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert event_in == await frigate_client.async_get_event(event_id)
+    assert event_handler.called
+
+
 async def test_async_get_events(
     aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
 ) -> None:
@@ -90,6 +124,7 @@ async def test_async_get_events(
                 "before": "2",
                 "limit": "3",
                 "has_clip": "1",
+                "sort": "date_asc",
             },
         )
         return web.json_response(events_in)
@@ -108,6 +143,7 @@ async def test_async_get_events(
         before=2,
         limit=3,
         has_clip=True,
+        sort="date_asc",
     )
 
 
@@ -161,6 +197,21 @@ async def test_async_get_config(
 
     frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
     assert config_in == await frigate_client.async_get_config()
+
+
+async def test_async_get_go2rtc_stream(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_go2rtc_stream."""
+    stream_in = {"producers": [{"medias": ["audio, sendonly, PCMU/8000"]}]}
+    stream_handler = AsyncMock(return_value=web.json_response(stream_in))
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.get("/api/go2rtc/streams/front_door", stream_handler)]
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert stream_in == await frigate_client.async_get_go2rtc_stream("front_door")
 
 
 async def test_async_get_path(
@@ -333,6 +384,108 @@ async def test_async_export_recording(
         == post_success
     )
     assert post_handler.called
+
+
+async def test_async_review_summarize(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_review_summarize."""
+
+    post_success = {"summary": "review_summary_data"}
+    post_handler = AsyncMock(return_value=web.json_response(post_success))
+
+    start_time = datetime.datetime.strptime(
+        "2023-09-23 13:33:44", "%Y-%m-%d %H:%M:%S"
+    ).timestamp()
+    end_time = datetime.datetime.strptime(
+        "2023-09-23 18:11:22", "%Y-%m-%d %H:%M:%S"
+    ).timestamp()
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [
+            web.post(
+                f"/api/review/summarize/start/{start_time}/end/{end_time}",
+                post_handler,
+            ),
+        ],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert (
+        await frigate_client.async_review_summarize(start_time, end_time)
+        == post_success
+    )
+    assert post_handler.called
+
+
+async def test_async_chat_completion(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_chat_completion."""
+    chat_response = {
+        "message": {
+            "role": "assistant",
+            "content": "There is a person at the front door.",
+        },
+        "finish_reason": "stop",
+        "tool_iterations": 1,
+        "tool_calls": [],
+    }
+
+    async def chat_handler(request: web.Request) -> web.Response:
+        """Chat completion handler."""
+        body = await request.json()
+        assert body["messages"] == [
+            {"role": "user", "content": "Is there anyone at the front door?"}
+        ]
+        assert body["max_tool_iterations"] == 5
+        assert body["stream"] is False
+        assert "include_live_image" not in body
+        return web.json_response(chat_response)
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.post("/api/chat/completion", chat_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_chat_completion(
+        "Is there anyone at the front door?"
+    )
+    assert result == chat_response
+
+
+async def test_async_chat_completion_with_camera(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_chat_completion with camera name for live image."""
+    chat_response = {
+        "message": {
+            "role": "assistant",
+            "content": "I can see a car in the driveway.",
+        },
+        "finish_reason": "stop",
+        "tool_iterations": 1,
+        "tool_calls": [],
+    }
+
+    async def chat_handler(request: web.Request) -> web.Response:
+        """Chat completion handler."""
+        body = await request.json()
+        assert body["include_live_image"] == "front_door"
+        return web.json_response(chat_response)
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.post("/api/chat/completion", chat_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_chat_completion(
+        "What do you see?", camera_name="front_door"
+    )
+    assert result == chat_response
 
 
 async def test_async_get_recordings_summary(
@@ -736,3 +889,363 @@ async def test_end_event(
     frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
     assert await frigate_client.async_end_event(event_id) == end_success
     assert end_handler.called
+
+
+async def test_async_get_faces_success(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_faces with successful response."""
+    faces_response = {
+        "bob": ["image1.jpg", "image2.jpg"],
+        "alice": ["image3.jpg"],
+        "train": ["train1.jpg"],
+    }
+    faces_handler = AsyncMock(return_value=web.json_response(faces_response))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get("/api/faces", faces_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_faces()
+    assert result == ["bob", "alice"]  # Should exclude "train"
+    assert faces_handler.called
+
+
+async def test_async_get_faces_non_dict_response(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_faces with non-dict response."""
+    faces_handler = AsyncMock(return_value=web.json_response(["bob", "alice"]))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get("/api/faces", faces_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_faces()
+    assert result == []
+
+
+async def test_async_get_faces_api_error(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_faces with API error."""
+    faces_handler = AsyncMock(return_value=web.Response(status=500))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get("/api/faces", faces_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_faces()
+    assert result == []
+
+
+async def test_async_get_classification_model_classes_success(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_classification_model_classes with successful response."""
+    model_name = "person_classifier"
+    classes_response: dict[str, Any] = {
+        "categories": {"delivery_person": {}, "red_shirt": {}}
+    }
+    classes_handler = AsyncMock(return_value=web.json_response(classes_response))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get(f"/api/classification/{model_name}/dataset", classes_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_classification_model_classes(model_name)
+    assert result == ["delivery_person", "red_shirt"]
+    assert classes_handler.called
+
+
+async def test_async_get_classification_model_classes_no_categories(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_classification_model_classes with response missing categories."""
+    model_name = "person_classifier"
+    classes_response = {"other_key": "value"}
+    classes_handler = AsyncMock(return_value=web.json_response(classes_response))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get(f"/api/classification/{model_name}/dataset", classes_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_classification_model_classes(model_name)
+    assert result == []
+
+
+async def test_async_get_classification_model_classes_categories_not_dict(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_classification_model_classes with categories not being a dict."""
+    model_name = "person_classifier"
+    classes_response = {"categories": ["delivery_person", "red_shirt"]}
+    classes_handler = AsyncMock(return_value=web.json_response(classes_response))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get(f"/api/classification/{model_name}/dataset", classes_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_classification_model_classes(model_name)
+    assert result == []
+
+
+async def test_async_get_classification_model_classes_api_error(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_classification_model_classes with API error."""
+    model_name = "person_classifier"
+    classes_handler = AsyncMock(return_value=web.Response(status=500))
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.get(f"/api/classification/{model_name}/dataset", classes_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    result = await frigate_client.async_get_classification_model_classes(model_name)
+    assert result == []
+
+
+async def test_async_get_reviews_unreviewed(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_reviews with reviewed=False (unreviewed only)."""
+    reviews_in = [
+        {
+            "id": "1735000000.123456-abc123",
+            "camera": "front_door",
+            "start_time": 1735000000.0,
+            "end_time": 1735000060.0,
+            "severity": "alert",
+            "thumb_path": "/media/frigate/clips/review/thumb.webp",
+            "data": {"detections": ["person"], "objects": ["person"]},
+        }
+    ]
+
+    async def reviews_handler(request: web.Request) -> web.Response:
+        """Reviews handler."""
+        _assert_request_params(
+            request,
+            {
+                "cameras": "test_camera1,test_camera2",
+                "labels": "test_label1,test_label2",
+                "zones": "test_zone1,test_zone2",
+                "severity": "alert",
+                "after": "1735000000.0",
+                "before": "1735100000.0",
+                "limit": "10",
+                "reviewed": "0",
+                "sort": "date_asc",
+            },
+        )
+        return web.json_response(reviews_in)
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.get("/api/review", reviews_handler)]
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert reviews_in == await frigate_client.async_get_reviews(
+        cameras=["test_camera1", "test_camera2"],
+        labels=["test_label1", "test_label2"],
+        zones=["test_zone1", "test_zone2"],
+        severity="alert",
+        after=1735000000.0,
+        before=1735100000.0,
+        limit=10,
+        reviewed=False,
+        sort="date_asc",
+    )
+
+
+async def test_async_get_reviews_reviewed(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_reviews with reviewed=True (reviewed only)."""
+    reviews_in = [
+        {
+            "id": "1735000000.123456-abc123",
+            "camera": "front_door",
+            "start_time": 1735000000.0,
+            "end_time": 1735000060.0,
+            "severity": "alert",
+            "thumb_path": "/media/frigate/clips/review/thumb.webp",
+            "data": {"detections": ["person"], "objects": ["person"]},
+        }
+    ]
+
+    async def reviews_handler(request: web.Request) -> web.Response:
+        """Reviews handler."""
+        _assert_request_params(
+            request,
+            {
+                "cameras": "test_camera",
+                "reviewed": "1",
+            },
+        )
+        return web.json_response(reviews_in)
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.get("/api/review", reviews_handler)]
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert reviews_in == await frigate_client.async_get_reviews(
+        cameras=["test_camera"],
+        reviewed=True,
+    )
+
+
+async def test_async_get_reviews_no_filter(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_get_reviews with reviewed=None (all reviews, no filter)."""
+    reviews_in = [
+        {
+            "id": "1735000000.123456-abc123",
+            "camera": "front_door",
+            "start_time": 1735000000.0,
+            "end_time": 1735000060.0,
+            "severity": "alert",
+            "thumb_path": "/media/frigate/clips/review/thumb.webp",
+            "data": {"detections": ["person"], "objects": ["person"]},
+        }
+    ]
+
+    async def reviews_handler(request: web.Request) -> web.Response:
+        """Reviews handler - should NOT have 'reviewed' or 'sort' params."""
+        # Verify neither 'reviewed' nor 'sort' is in the query params
+        assert "reviewed" not in request.query
+        assert "sort" not in request.query
+        _assert_request_params(
+            request,
+            {
+                "cameras": "test_camera",
+            },
+        )
+        return web.json_response(reviews_in)
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.get("/api/review", reviews_handler)]
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert reviews_in == await frigate_client.async_get_reviews(
+        cameras=["test_camera"],
+    )
+
+
+async def test_async_set_reviews_viewed(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test async_set_reviews_viewed."""
+    post_success = {"success": True, "message": "Reviews updated"}
+
+    async def reviews_viewed_handler(request: web.Request) -> web.Response:
+        """Reviews viewed handler."""
+        body = await request.json()
+        assert body == {"ids": ["review_id_1", "review_id_2"], "reviewed": True}
+        return web.json_response(post_success)
+
+    server = await start_frigate_server(
+        aiohttp_server,
+        [web.post("/api/reviews/viewed", reviews_viewed_handler)],
+    )
+
+    frigate_client = FrigateApiClient(str(server.make_url("/")), aiohttp_session)
+    assert (
+        await frigate_client.async_set_reviews_viewed(
+            ["review_id_1", "review_id_2"], viewed=True
+        )
+        == post_success
+    )
+
+
+async def test_get_auth_headers_basic_mode(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test get_auth_headers sends Basic auth and never calls /api/login."""
+    login_handler = AsyncMock(return_value=web.Response(status=200))
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.post("/api/login", login_handler)]
+    )
+    frigate_client = FrigateApiClient(
+        str(server.make_url("/")),
+        aiohttp_session,
+        username="user",
+        password="pass",
+        auth_mode=AUTH_MODE_BASIC,
+    )
+
+    headers = await frigate_client.get_auth_headers()
+
+    assert headers == {"Authorization": "Basic dXNlcjpwYXNz"}
+    assert not login_handler.called
+
+
+async def test_get_auth_headers_basic_mode_missing_credentials(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test get_auth_headers omits Basic auth when credentials are missing."""
+    server = await start_frigate_server(aiohttp_server, [])
+    frigate_client = FrigateApiClient(
+        str(server.make_url("/")),
+        aiohttp_session,
+        auth_mode=AUTH_MODE_BASIC,
+    )
+
+    headers = await frigate_client.get_auth_headers()
+
+    assert headers == {}
+
+
+async def test_get_auth_headers_bearer_mode(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test get_auth_headers sends a static token and never calls /api/login."""
+    login_handler = AsyncMock(return_value=web.Response(status=200))
+
+    server = await start_frigate_server(
+        aiohttp_server, [web.post("/api/login", login_handler)]
+    )
+    frigate_client = FrigateApiClient(
+        str(server.make_url("/")),
+        aiohttp_session,
+        password="static-token",
+        auth_mode=AUTH_MODE_BEARER,
+    )
+
+    headers = await frigate_client.get_auth_headers()
+
+    assert headers == {"Authorization": "Bearer static-token"}
+    assert not login_handler.called
+
+
+async def test_get_auth_headers_bearer_mode_missing_password(
+    aiohttp_session: aiohttp.ClientSession, aiohttp_server: Any
+) -> None:
+    """Test get_auth_headers omits Bearer auth when no password is set."""
+    server = await start_frigate_server(aiohttp_server, [])
+    frigate_client = FrigateApiClient(
+        str(server.make_url("/")),
+        aiohttp_session,
+        auth_mode=AUTH_MODE_BEARER,
+    )
+
+    headers = await frigate_client.get_auth_headers()
+
+    assert headers == {}

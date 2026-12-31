@@ -69,6 +69,7 @@ async def test_switch_state(hass: HomeAssistant) -> None:
     entity_state = hass.states.get(TEST_SWITCH_FRONT_DOOR_AUDIO_DETECT_ENTITY_ID)
     assert entity_state
     assert entity_state.state == "on"
+    assert entity_state.attributes["friendly_name"] == "Front Doorbell Audio detection"
 
     async_fire_mqtt_message(hass, "frigate/front_door/ptz_autotracker/state", "ON")
     await hass.async_block_till_done()
@@ -157,6 +158,7 @@ async def test_switch_device_info(hass: HomeAssistant) -> None:
         identifiers={(DOMAIN, f"{config_entry.entry_id}:front_door")}
     )
     assert device
+    assert device.name == "Front Doorbell"
     assert device.manufacturer == NAME
 
     assert device.model

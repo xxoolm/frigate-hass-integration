@@ -26,6 +26,8 @@ from . import (
     get_friendly_name,
     get_frigate_device_identifier,
     get_frigate_entity_unique_id,
+    get_frigate_friendly_name,
+    get_frigate_via_device,
     get_zones,
 )
 from .const import ATTR_CONFIG, DOMAIN, NAME
@@ -79,6 +81,7 @@ class FrigateObjectOccupancySensor(FrigateMQTTEntity, BinarySensorEntity):
         obj_name: str,
     ) -> None:
         """Construct a new FrigateObjectOccupancySensor."""
+        self._set_entity_id("binary_sensor", cam_name, obj_name, "occupancy")
         self._cam_name = cam_name
         self._obj_name = obj_name
         self._is_on = False
@@ -125,8 +128,8 @@ class FrigateObjectOccupancySensor(FrigateMQTTEntity, BinarySensorEntity):
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, self._cam_name)
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
-            "name": get_friendly_name(self._cam_name),
+            **get_frigate_via_device(self.hass, self._config_entry),
+            "name": get_frigate_friendly_name(self.frigate_config, self._cam_name),
             "model": self._get_model(),
             "configuration_url": f"{self._config_entry.data.get(CONF_URL)}/cameras/{self._cam_name if self._cam_name not in get_zones(self._frigate_config) else ''}",
             "manufacturer": NAME,
@@ -156,6 +159,8 @@ class FrigateObjectOccupancySensor(FrigateMQTTEntity, BinarySensorEntity):
 class FrigateAudioSensor(FrigateMQTTEntity, BinarySensorEntity):
     """Frigate Audio Sensor class."""
 
+    _attr_translation_key = "audio"
+
     def __init__(
         self,
         config_entry: ConfigEntry,
@@ -164,8 +169,12 @@ class FrigateAudioSensor(FrigateMQTTEntity, BinarySensorEntity):
         audio_name: str,
     ) -> None:
         """Construct a new FrigateAudioSensor."""
+        self._set_entity_id("binary_sensor", cam_name, audio_name, "sound")
         self._cam_name = cam_name
         self._audio_name = audio_name
+        self._attr_translation_placeholders = {
+            "label": audio_name.replace("_", " ").capitalize()
+        }
         self._is_on = False
         self._frigate_config = frigate_config
 
@@ -206,17 +215,12 @@ class FrigateAudioSensor(FrigateMQTTEntity, BinarySensorEntity):
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, self._cam_name)
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
-            "name": get_friendly_name(self._cam_name),
+            **get_frigate_via_device(self.hass, self._config_entry),
+            "name": get_frigate_friendly_name(self.frigate_config, self._cam_name),
             "model": self._get_model(),
             "configuration_url": f"{self._config_entry.data.get(CONF_URL)}/cameras/{self._cam_name}",
             "manufacturer": NAME,
         }
-
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        return f"{self._audio_name} sound"
 
     @property
     def is_on(self) -> bool:
@@ -246,6 +250,7 @@ class FrigateMotionSensor(FrigateMQTTEntity, BinarySensorEntity):
         cam_name: str,
     ) -> None:
         """Construct a new FrigateMotionSensor."""
+        self._set_entity_id("binary_sensor", cam_name, "motion")
         self._cam_name = cam_name
         self._is_on = False
         self._frigate_config = frigate_config
@@ -287,8 +292,8 @@ class FrigateMotionSensor(FrigateMQTTEntity, BinarySensorEntity):
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, self._cam_name)
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
-            "name": get_friendly_name(self._cam_name),
+            **get_frigate_via_device(self.hass, self._config_entry),
+            "name": get_frigate_friendly_name(self.frigate_config, self._cam_name),
             "model": self._get_model(),
             "configuration_url": f"{self._config_entry.data.get(CONF_URL)}/cameras/{self._cam_name if self._cam_name not in get_zones(self._frigate_config) else ''}",
             "manufacturer": NAME,

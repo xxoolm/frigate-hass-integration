@@ -8,14 +8,19 @@ https://github.com/blakeblackshear/frigate-hass-integration
 from __future__ import annotations
 
 from collections.abc import Callable
+import datetime
 from datetime import timedelta
+import functools
 import logging
 import re
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from awesomeversion import AwesomeVersion
+from titlecase import titlecase
+import voluptuous as vol
 
 from custom_components.frigate.config_flow import get_config_entry_title
+from homeassistant.components import mqtt
 from homeassistant.components.mqtt.models import ReceiveMessage
 from homeassistant.components.mqtt.subscription import (
     EntitySubscription,
@@ -25,44 +30,59 @@ from homeassistant.components.mqtt.subscription import (
 )
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (
-    ATTR_MODEL,
-    CONF_HOST,
-    CONF_PASSWORD,
-    CONF_URL,
-    CONF_USERNAME,
+from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_URL, CONF_USERNAME
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    SupportsResponse,
+    callback,
+    valid_entity_id,
 )
-from homeassistant.core import HomeAssistant, callback, valid_entity_id
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+    llm,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity import DeviceInfo, Entity
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.loader import async_get_integration
 from homeassistant.util import slugify
 
-from .api import FrigateApiClient, FrigateApiClientError
+from .api import AUTH_MODE_LOGIN, FrigateApiClient, FrigateApiClientError
 from .const import (
     ATTR_CLIENT,
     ATTR_CONFIG,
+    ATTR_CONFIG_ENTRY_ID,
     ATTR_COORDINATOR,
+    ATTR_END_TIME,
+    ATTR_LLM_UNREGISTER,
+    ATTR_MODEL,
+    ATTR_START_TIME,
     ATTR_WS_EVENT_PROXY,
+    ATTR_WS_REVIEW_PROXY,
+    CONF_AUTH_MODE,
     CONF_CAMERA_STATIC_IMAGE_HEIGHT,
     CONF_RTMP_URL_TEMPLATE,
+    CONF_VALIDATE_SSL,
     DOMAIN,
     FRIGATE_RELEASES_URL,
     FRIGATE_VERSION_ERROR_CUTOFF,
     NAME,
     PLATFORMS,
+    SERVICE_REVIEW_SUMMARIZE,
     STARTUP_MESSAGE,
     STATUS_ERROR,
     STATUS_RUNNING,
     STATUS_STARTING,
 )
+from .llm_functions import FrigateServiceAPI
 from .views import async_setup as views_async_setup
 from .ws_api import async_setup as ws_api_async_setup
-from .ws_event_proxy import WSEventProxy
+from .ws_proxy import WSEventProxy, WSReviewProxy
 
 SCAN_INTERVAL = timedelta(seconds=5)
 
@@ -91,6 +111,25 @@ def get_frigate_device_identifier(
     return (DOMAIN, entry.entry_id)
 
 
+def get_frigate_via_device(hass: HomeAssistant, entry: ConfigEntry) -> DeviceInfo:
+    """Get the parent Frigate device link for this Home Assistant version."""
+    identifier = get_frigate_device_identifier(entry)
+    if "via_device_id" in DeviceInfo.__annotations__:
+        device_registry = dr.async_get(hass)
+        if hasattr(device_registry, "async_get_device_by_identifier"):
+            device = device_registry.async_get_device_by_identifier(
+                identifier, entry.entry_id
+            )
+        else:
+            device = device_registry.async_get_device({identifier})
+        if not device:
+            return {}
+        device_info: DeviceInfo = {}
+        device_info["via_device_id"] = device.id  # type: ignore[typeddict-unknown-key]
+        return device_info
+    return {"via_device": identifier}
+
+
 def get_frigate_entity_unique_id(
     config_entry_id: str, type_name: str, name: str
 ) -> str:
@@ -98,9 +137,35 @@ def get_frigate_entity_unique_id(
     return f"{config_entry_id}:{type_name}:{name}"
 
 
+@functools.lru_cache(maxsize=1024)
 def get_friendly_name(name: str) -> str:
     """Get a friendly version of a name."""
-    return name.replace("_", " ").title()
+    result: str = titlecase(name.replace("_", " "))
+    return result
+
+
+def get_frigate_friendly_name(frigate_config: dict[str, Any], name: str) -> str:
+    """Get the display name for a Frigate camera or zone.
+
+    Frigate lets cameras and zones configure a `friendly_name`, which should be
+    used for display purposes instead of the internal name. Falls back to a
+    title-cased version of the internal name.
+    """
+    cameras: dict[str, Any] = frigate_config.get("cameras", {})
+
+    device_config: dict[str, Any] | None = cameras.get(name)
+    if device_config is None:
+        for camera_config in cameras.values():
+            zones: dict[str, Any] = camera_config.get("zones", {})
+            if name in zones:
+                device_config = zones[name]
+                break
+
+    friendly_name = (device_config or {}).get("friendly_name")
+    if isinstance(friendly_name, str) and friendly_name.strip():
+        return friendly_name.strip()
+
+    return get_friendly_name(name)
 
 
 def get_cameras(config: dict[str, Any]) -> set[str]:
@@ -113,22 +178,52 @@ def get_cameras(config: dict[str, Any]) -> set[str]:
     return cameras
 
 
+def get_camera_model_config(
+    config: dict[str, Any], cam_config: dict[str, Any]
+) -> dict[str, Any]:
+    """Get the detector model config that applies to a camera.
+
+    Frigate 0.19+ supports multiple models, each identified by a scene, with the
+    camera selecting one via `detect.scene`. Earlier versions have a single
+    global `model` config.
+    """
+    models = config.get("models")
+
+    if isinstance(models, list) and models:
+        scene = (cam_config.get("detect") or {}).get("scene") or "all"
+
+        for model in models:
+            if model.get("scene") == scene:
+                return cast(dict[str, Any], model)
+
+        # fall back to the default scene, else the first configured model
+        for model in models:
+            if model.get("scene") == "all":
+                return cast(dict[str, Any], model)
+
+        return cast(dict[str, Any], models[0])
+
+    return cast(dict[str, Any], config.get("model") or {})
+
+
 def get_cameras_and_objects(
     config: dict[str, Any], include_all: bool = True
 ) -> set[tuple[str, str]]:
     """Get cameras and tracking object tuples."""
     camera_objects = set()
     for cam_name, cam_config in config["cameras"].items():
+        model_config = get_camera_model_config(config, cam_config)
+
         for obj in cam_config["objects"]["track"]:
-            if obj in config["model"].get(
+            if obj in model_config.get(
                 "non_logo_attributes", ["face", "license_plate"]
             ):
                 # don't create sensors for attributes that are not logos
                 continue
 
-            if not verify_frigate_version(config, "0.16") and obj in config[
-                "model"
-            ].get("all_attributes", ["amazon", "fedex", "ups"]):
+            if not verify_frigate_version(config, "0.16") and obj in model_config.get(
+                "all_attributes", ["amazon", "fedex", "ups"]
+            ):
                 # Logo attributes are only supported in Frigate 0.16+
                 continue
 
@@ -151,6 +246,63 @@ def get_cameras_and_audio(config: dict[str, Any]) -> set[tuple[str, str]]:
                 camera_audio.add((cam_name, audio))
 
     return camera_audio
+
+
+def get_classification_models_and_cameras(
+    config: dict[str, Any],
+) -> set[tuple[str, str]]:
+    """Get classification models and cameras tuples."""
+    model_cameras = set()
+    classification_config = config.get("classification", {}).get("custom", {})
+
+    for model_key, model_config in classification_config.items():
+        state_config = model_config.get("state_config")
+
+        if state_config:
+            cameras = state_config.get("cameras", {})
+
+            for camera_name in cameras.keys():
+                model_cameras.add((camera_name, model_key))
+
+    return model_cameras
+
+
+def get_object_classification_models_and_cameras(
+    config: dict[str, Any],
+) -> set[tuple[str, str]]:
+    """Get object classification models and cameras tuples."""
+    model_cameras = set()
+    classification_config = config.get("classification", {}).get("custom", {})
+
+    for model_key, model_config in classification_config.items():
+        object_config = model_config.get("object_config")
+
+        if object_config:
+            # Get the objects this model classifies
+            objects_to_classify = object_config.get("objects", [])
+
+            # Find cameras that track these objects
+            for cam_name, cam_config in config.get("cameras", {}).items():
+                tracked_objects = cam_config.get("objects", {}).get("track", [])
+
+                # If any of the objects to classify are tracked by this camera, add it
+                if any(obj in tracked_objects for obj in objects_to_classify):
+                    model_cameras.add((cam_name, model_key))
+
+    return model_cameras
+
+
+def get_known_plates(config: dict[str, Any]) -> set[str]:
+    """Get known license plates from configuration."""
+    known_plates: set[str] = set()
+    lpr_config = config.get("lpr", {})
+
+    known_plates_config = lpr_config.get("known_plates", {})
+
+    if isinstance(known_plates_config, dict):
+        known_plates.update(known_plates_config.keys())
+
+    return known_plates
 
 
 def get_cameras_zones_and_objects(config: dict[str, Any]) -> set[tuple[str, str]]:
@@ -191,9 +343,9 @@ def get_zones(config: dict[str, Any]) -> set[str]:
     return cameras_zones
 
 
-def decode_if_necessary(data: str | bytes) -> str:
+def decode_if_necessary(data: str | bytes | bytearray) -> str:
     """Decode a string if necessary."""
-    return data.decode("utf-8") if isinstance(data, bytes) else data
+    return data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -214,12 +366,26 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up this integration using UI."""
+    if not await mqtt.async_wait_for_mqtt_client(hass):
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            "mqtt_not_available",
+            is_fixable=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="mqtt_not_available",
+            learn_more_url="https://www.home-assistant.io/integrations/mqtt/",
+        )
+        raise ConfigEntryNotReady("The MQTT integration is not set up")
+    ir.async_delete_issue(hass, DOMAIN, "mqtt_not_available")
+
     client = FrigateApiClient(
         str(entry.data.get(CONF_URL)),
         async_get_clientsession(hass),
         entry.data.get(CONF_USERNAME),
         entry.data.get(CONF_PASSWORD),
-        bool(entry.data.get("validate_ssl")),
+        entry.data.get(CONF_VALIDATE_SSL, True),
+        entry.data.get(CONF_AUTH_MODE, AUTH_MODE_LOGIN),
     )
     coordinator = FrigateDataUpdateCoordinator(hass, client=client)
     await coordinator.async_config_entry_first_refresh()
@@ -248,12 +414,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ws_event_proxy = WSEventProxy(hass, config["mqtt"]["topic_prefix"])
     entry.async_on_unload(lambda: ws_event_proxy.unsubscribe_all(hass))
 
+    ws_review_proxy = WSReviewProxy(hass, config["mqtt"]["topic_prefix"])
+    entry.async_on_unload(lambda: ws_review_proxy.unsubscribe_all(hass))
+
     hass.data[DOMAIN][entry.entry_id] = {
         ATTR_COORDINATOR: coordinator,
         ATTR_CLIENT: client,
         ATTR_CONFIG: config,
         ATTR_MODEL: model,
         ATTR_WS_EVENT_PROXY: ws_event_proxy,
+        ATTR_WS_REVIEW_PROXY: ws_review_proxy,
     }
 
     # Remove old devices associated with cameras that have since been removed
@@ -339,7 +509,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             and valid_entity_id(new_id)
             and not entity_registry.async_get(new_id)
         ):
-            new_name = f"{get_friendly_name(cam_name)} {obj_name} Count".title()
+            new_name = titlecase(
+                f"{get_frigate_friendly_name(config, cam_name)} {obj_name} Count"
+            )
             entity_registry.async_update_entity(
                 entity_id=entity_id,
                 new_entity_id=new_id,
@@ -349,7 +521,111 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
 
+    # Register LLM API if Frigate 0.18+ and not already registered
+    if (
+        verify_frigate_version(config, "0.18")
+        and ATTR_LLM_UNREGISTER not in hass.data[DOMAIN]
+    ):
+        hass.data[DOMAIN][ATTR_LLM_UNREGISTER] = llm.async_register_api(
+            hass, FrigateServiceAPI(hass=hass)
+        )
+
+    # Register review summarize service if Frigate version is 0.17+
+    if verify_frigate_version(config, "0.17"):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_REVIEW_SUMMARIZE,
+            async_review_summarize_service,
+            vol.Schema(
+                {
+                    vol.Required(ATTR_START_TIME): str,
+                    vol.Required(ATTR_END_TIME): str,
+                    vol.Optional(ATTR_CONFIG_ENTRY_ID): str,
+                }
+            ),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
     return True
+
+
+def get_loaded_client_for_service_call(
+    hass: HomeAssistant, call: ServiceCall
+) -> FrigateApiClient:
+    """Get the client for the Frigate instance a service call is targeting.
+
+    The instance may be specified explicitly with a config entry id. If it is
+    not, and there's only a single Frigate instance loaded, that instance is
+    used, otherwise the caller must say which instance they mean.
+    """
+    entry_ids = [
+        entry.entry_id
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if ATTR_CLIENT in hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    ]
+
+    config_entry_id: str | None = call.data.get(ATTR_CONFIG_ENTRY_ID)
+
+    if config_entry_id is not None:
+        if config_entry_id not in entry_ids:
+            raise ServiceValidationError(
+                f"Frigate instance '{config_entry_id}' is not loaded. "
+                f"{get_frigate_instances_description(hass, entry_ids)}"
+            )
+    elif len(entry_ids) == 1:
+        config_entry_id = entry_ids[0]
+    elif not entry_ids:
+        raise ServiceValidationError("No Frigate instance is loaded.")
+    else:
+        raise ServiceValidationError(
+            f"There is more than one Frigate instance loaded, so "
+            f"'{ATTR_CONFIG_ENTRY_ID}' must be specified. "
+            f"{get_frigate_instances_description(hass, entry_ids)}"
+        )
+
+    return cast(FrigateApiClient, hass.data[DOMAIN][config_entry_id][ATTR_CLIENT])
+
+
+def get_frigate_instances_description(hass: HomeAssistant, entry_ids: list[str]) -> str:
+    """Describe the loaded Frigate instances for use in an error message."""
+    entries = hass.config_entries.async_entries(DOMAIN)
+    instances = ", ".join(
+        f"{entry.title} ({entry.entry_id})"
+        for entry in entries
+        if entry.entry_id in entry_ids
+    )
+    return f"Loaded instances: {instances}" if instances else "No instances are loaded."
+
+
+async def async_review_summarize_service(call: ServiceCall) -> Any:
+    """Handle review summarize service call."""
+    hass = call.hass
+
+    client = get_loaded_client_for_service_call(hass, call)
+
+    # Get the service data from the call
+    start_time = call.data[ATTR_START_TIME]
+    end_time = call.data[ATTR_END_TIME]
+
+    # Validate datetime format and convert to timestamps
+    try:
+        start_timestamp = datetime.datetime.strptime(
+            start_time, "%Y-%m-%d %H:%M:%S"
+        ).timestamp()
+        end_timestamp = datetime.datetime.strptime(
+            end_time, "%Y-%m-%d %H:%M:%S"
+        ).timestamp()
+    except ValueError as exc:
+        raise ServiceValidationError(
+            f"Invalid datetime format. Expected 'YYYY-MM-DD HH:MM:SS': {exc}"
+        )
+
+    try:
+        result = await client.async_review_summarize(start_timestamp, end_timestamp)
+        return result
+    except Exception as exc:
+        _LOGGER.error("Review summarize failed: %s", exc)
+        raise ServiceValidationError(f"Review summarize failed: {exc}") from exc
 
 
 class FrigateDataUpdateCoordinator(DataUpdateCoordinator):
@@ -384,6 +660,15 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
             .async_shutdown()
         )
         hass.data[DOMAIN].pop(config_entry.entry_id)
+
+        # Unregister LLM API if no more Frigate entries remain
+        remaining = {
+            k
+            for k, v in hass.data[DOMAIN].items()
+            if isinstance(v, dict) and ATTR_CLIENT in v
+        }
+        if not remaining and ATTR_LLM_UNREGISTER in hass.data[DOMAIN]:
+            hass.data[DOMAIN].pop(ATTR_LLM_UNREGISTER)()
 
     return unload_ok
 
@@ -473,6 +758,23 @@ class FrigateEntity(Entity):
 
         self._config_entry = config_entry
         self._available = True
+
+    def _set_entity_id(self, platform: str, *parts: str) -> None:
+        """Set the entity ID from the raw Frigate names.
+
+        Entity names can be friendly or translated for display purposes, but an
+        entity ID is part of the interface. Deriving it explicitly from the raw
+        Frigate names keeps it stable when the display name changes.
+        """
+        self.entity_id = f"{platform}.{slugify(' '.join(parts))}"
+
+    @property
+    def frigate_config(self) -> dict[str, Any]:
+        """Return the config of the Frigate instance this entity belongs to."""
+        return cast(
+            dict[str, Any],
+            self.hass.data[DOMAIN][self._config_entry.entry_id][ATTR_CONFIG],
+        )
 
     @property
     def available(self) -> bool:

@@ -11,8 +11,11 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.frigate import (
+    get_camera_model_config,
     get_frigate_device_identifier,
     get_frigate_entity_unique_id,
+    get_frigate_friendly_name,
+    get_frigate_via_device,
 )
 from custom_components.frigate.api import FrigateApiClientError
 from custom_components.frigate.const import (
@@ -23,7 +26,12 @@ from custom_components.frigate.const import (
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_URL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
+from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.loader import async_get_integration
 
 from . import (
@@ -35,6 +43,96 @@ from . import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def test_get_frigate_via_device_legacy(hass: HomeAssistant) -> None:
+    """Test getting the Frigate via_device link on older Home Assistant versions."""
+    config_entry = create_mock_frigate_config_entry(hass)
+
+    assert get_frigate_via_device(hass, config_entry) == {
+        "via_device": get_frigate_device_identifier(config_entry)
+    }
+
+
+async def test_get_frigate_via_device_id(hass: HomeAssistant) -> None:
+    """Test getting the Frigate via_device_id link when Home Assistant supports it."""
+    config_entry = create_mock_frigate_config_entry(hass)
+    device_registry = dr.async_get(hass)
+    identifier = get_frigate_device_identifier(config_entry)
+    device = device_registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={identifier},
+    )
+
+    with patch.dict(DeviceInfo.__annotations__, {"via_device_id": str}):
+        assert get_frigate_via_device(hass, config_entry) == {
+            "via_device_id": device.id
+        }
+
+
+async def test_get_frigate_via_device_id_uses_identifier_lookup(
+    hass: HomeAssistant,
+) -> None:
+    """Test getting the Frigate via_device_id link with the new registry lookup."""
+    config_entry = create_mock_frigate_config_entry(hass)
+    device_registry = dr.async_get(hass)
+    identifier = get_frigate_device_identifier(config_entry)
+    device = device_registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={identifier},
+    )
+
+    with patch.object(
+        device_registry,
+        "async_get_device_by_identifier",
+        return_value=device,
+        create=True,
+    ) as get_device:
+        with patch.dict(DeviceInfo.__annotations__, {"via_device_id": str}):
+            assert get_frigate_via_device(hass, config_entry) == {
+                "via_device_id": device.id
+            }
+
+    get_device.assert_called_once_with(identifier, config_entry.entry_id)
+
+
+async def test_get_frigate_via_device_id_missing_parent(
+    hass: HomeAssistant,
+) -> None:
+    """Test no Frigate via_device_id link before the parent device exists."""
+    config_entry = create_mock_frigate_config_entry(hass)
+
+    with patch.dict(DeviceInfo.__annotations__, {"via_device_id": str}):
+        assert get_frigate_via_device(hass, config_entry) == {}
+
+
+def test_get_frigate_friendly_name() -> None:
+    """Test resolving the display name of cameras and zones."""
+    config: dict[str, Any] = {
+        "cameras": {
+            "front_door": {
+                "friendly_name": "Front Doorbell",
+                "zones": {"steps": {"friendly_name": "Back Steps"}},
+            },
+            "driveway": {},
+        }
+    }
+
+    # A configured friendly name takes precedence over the internal name.
+    assert get_frigate_friendly_name(config, "front_door") == "Front Doorbell"
+    assert get_frigate_friendly_name(config, "steps") == "Back Steps"
+
+    # Fall back to a title-cased internal name when there is no friendly name.
+    assert get_frigate_friendly_name(config, "driveway") == "Driveway"
+    assert get_frigate_friendly_name(config, "steps") == "Back Steps"
+    assert get_frigate_friendly_name(config, "unknown") == "Unknown"
+    assert (
+        get_frigate_friendly_name(
+            {"cameras": {"front_door": {"friendly_name": "  "}}}, "front_door"
+        )
+        == "Front Door"
+    )
+    assert get_frigate_friendly_name({}, "front_door") == "Front Door"
 
 
 async def test_entry_unload(hass: HomeAssistant) -> None:
@@ -84,6 +182,25 @@ async def test_entry_async_get_config_fail(hass: HomeAssistant) -> None:
 
     config_entry = await setup_mock_frigate_config_entry(hass, client=client)
     assert config_entry.state == ConfigEntryState.SETUP_RETRY
+
+
+async def test_entry_mqtt_not_available(hass: HomeAssistant) -> None:
+    """Test setup retries and raises a repair issue when MQTT is not set up."""
+
+    with patch(
+        "custom_components.frigate.mqtt.async_wait_for_mqtt_client",
+        return_value=False,
+    ):
+        config_entry = await setup_mock_frigate_config_entry(hass)
+    assert config_entry.state == ConfigEntryState.SETUP_RETRY
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "mqtt_not_available")
+
+    await hass.config_entries.async_unload(config_entry.entry_id)
+    config_entry = await setup_mock_frigate_config_entry(
+        hass, config_entry=config_entry
+    )
+    assert config_entry.state == ConfigEntryState.LOADED
+    assert not ir.async_get(hass).async_get_issue(DOMAIN, "mqtt_not_available")
 
 
 async def test_entry_async_get_version_incompatible(hass: HomeAssistant) -> None:
@@ -582,3 +699,83 @@ async def test_older_frigate_no_logo_sensors(hass: HomeAssistant) -> None:
     assert not entity_registry.async_get_entity_id(
         DOMAIN, "sensor", "front_door_amazon_count"
     )
+
+
+def test_get_camera_model_config_legacy() -> None:
+    """Test the global model config is used when there is no models list."""
+    config: dict[str, Any] = copy.deepcopy(TEST_CONFIG)
+
+    assert (
+        get_camera_model_config(config, config["cameras"]["front_door"])
+        == config["model"]
+    )
+
+
+def test_get_camera_model_config_no_model() -> None:
+    """Test an empty model config is returned when there is no model at all."""
+    assert get_camera_model_config({}, {}) == {}
+
+
+def test_get_camera_model_config_multiple_models() -> None:
+    """Test the per-camera model is selected in Frigate 0.19+."""
+    default_model = {"scene": "all", "non_logo_attributes": ["face"]}
+    indoor_model = {"scene": "indoor", "non_logo_attributes": ["license_plate"]}
+    config: dict[str, Any] = {"models": [default_model, indoor_model]}
+
+    # The camera's scene selects the model.
+    assert (
+        get_camera_model_config(config, {"detect": {"scene": "indoor"}}) == indoor_model
+    )
+
+    # No scene, or an unknown scene, falls back to the default "all" scene.
+    assert get_camera_model_config(config, {}) == default_model
+    assert get_camera_model_config(config, {"detect": {"scene": None}}) == default_model
+    assert (
+        get_camera_model_config(config, {"detect": {"scene": "nonexistent"}})
+        == default_model
+    )
+
+    # Without an "all" scene, the first model is used.
+    assert (
+        get_camera_model_config(
+            {"models": [indoor_model]}, {"detect": {"scene": "nonexistent"}}
+        )
+        == indoor_model
+    )
+
+
+async def test_multiple_models_object_sensors(hass: HomeAssistant) -> None:
+    """Test object sensors use the camera's own model in Frigate 0.19+."""
+    config: dict[str, Any] = copy.deepcopy(TEST_CONFIG)
+    config["version"] = "0.19-0"
+
+    # Frigate 0.19 replaces the global model with a per-scene list of models.
+    all_attributes = config["model"]["all_attributes"]
+    del config["model"]
+    config["models"] = [
+        {
+            "scene": "all",
+            "all_attributes": all_attributes,
+            # "amazon" is not a logo in the default scene ...
+            "non_logo_attributes": ["face", "license_plate", "amazon"],
+        },
+        {
+            "scene": "indoor",
+            "all_attributes": all_attributes,
+            # ... but it is in the scene this camera uses.
+            "non_logo_attributes": ["face", "license_plate"],
+        },
+    ]
+    config["cameras"]["front_door"]["detect"]["scene"] = "indoor"
+
+    client = create_mock_frigate_client()
+    client.async_get_config = AsyncMock(return_value=config)
+
+    await setup_mock_frigate_config_entry(hass, client=client)
+    await hass.async_block_till_done()
+
+    # The camera's model treats "amazon" as a logo, so the sensor is created.
+    assert hass.states.get("sensor.front_door_amazon_count")
+
+    # "face" is a non-logo attribute in both models, so it gets no sensor.
+    assert not hass.states.get("sensor.front_door_face_count")

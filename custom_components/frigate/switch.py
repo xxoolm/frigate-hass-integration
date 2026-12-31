@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from titlecase import titlecase
+
 from homeassistant.components.mqtt import async_publish
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -20,6 +22,9 @@ from . import (
     get_friendly_name,
     get_frigate_device_identifier,
     get_frigate_entity_unique_id,
+    get_frigate_friendly_name,
+    get_frigate_via_device,
+    verify_frigate_version,
 )
 from .const import ATTR_CONFIG, DOMAIN, NAME
 from .icons import get_icon_from_switch
@@ -42,6 +47,22 @@ async def async_setup_entry(
                 FrigateSwitch(entry, frigate_config, camera, "recordings", True),
                 FrigateSwitch(entry, frigate_config, camera, "snapshots", True),
                 FrigateSwitch(entry, frigate_config, camera, "improve_contrast", False),
+                FrigateSwitch(
+                    entry,
+                    frigate_config,
+                    camera,
+                    "review_alerts",
+                    True,
+                    "review_alerts",
+                ),
+                FrigateSwitch(
+                    entry,
+                    frigate_config,
+                    camera,
+                    "review_detections",
+                    True,
+                    "review_detections",
+                ),
             ]
         )
 
@@ -73,6 +94,27 @@ async def async_setup_entry(
                 ),
             )
 
+        # GenAI switches require Frigate 0.17+
+        if verify_frigate_version(frigate_config, "0.17"):
+            entities.extend(
+                [
+                    FrigateSwitch(
+                        entry,
+                        frigate_config,
+                        camera,
+                        "object_descriptions",
+                        False,
+                    ),
+                    FrigateSwitch(
+                        entry,
+                        frigate_config,
+                        camera,
+                        "review_descriptions",
+                        False,
+                    ),
+                ]
+            )
+
     async_add_entities(entities)
 
 
@@ -100,6 +142,11 @@ class FrigateSwitch(FrigateMQTTEntity, SwitchEntity):
             f"/{self._cam_name}/{self._switch_name}/set"
         )
         self._descriptive_name = descriptive_name if descriptive_name else switch_name
+        self._set_entity_id("switch", self._cam_name, self._descriptive_name)
+        if self._descriptive_name == "audio_detection":
+            self._attr_translation_key = "audio_detection"
+        else:
+            self._attr_name = titlecase(get_friendly_name(self._descriptive_name))
 
         self._attr_entity_registry_enabled_default = default_enabled
         self._icon = get_icon_from_switch(self._switch_name)
@@ -140,17 +187,12 @@ class FrigateSwitch(FrigateMQTTEntity, SwitchEntity):
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, self._cam_name)
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
-            "name": get_friendly_name(self._cam_name),
+            **get_frigate_via_device(self.hass, self._config_entry),
+            "name": get_frigate_friendly_name(self.frigate_config, self._cam_name),
             "model": self._get_model(),
             "configuration_url": f"{self._config_entry.data.get(CONF_URL)}/cameras/{self._cam_name}",
             "manufacturer": NAME,
         }
-
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        return f"{get_friendly_name(self._descriptive_name)}".title()
 
     @property
     def is_on(self) -> bool:

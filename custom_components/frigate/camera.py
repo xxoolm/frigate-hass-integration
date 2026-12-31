@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
+from time import monotonic
 from typing import Any
 
+import aiohttp
 import async_timeout
+from awesomeversion import AwesomeVersion, AwesomeVersionCompareException
 from jinja2 import Template
 import voluptuous as vol
 from yarl import URL
 
-from custom_components.frigate.api import FrigateApiClient
+from custom_components.frigate.api import FrigateApiClient, FrigateApiClientError
 from homeassistant.components.camera import (
     Camera,
     CameraEntityFeature,
@@ -22,7 +26,7 @@ from homeassistant.components.mqtt import async_publish
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, SupportsResponse, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import DeviceInfo
@@ -35,9 +39,10 @@ from . import (
     FrigateMQTTEntity,
     ReceiveMessage,
     decode_if_necessary,
-    get_friendly_name,
     get_frigate_device_identifier,
     get_frigate_entity_unique_id,
+    get_frigate_friendly_name,
+    get_frigate_via_device,
     verify_frigate_version,
 )
 from .const import (
@@ -50,6 +55,7 @@ from .const import (
     ATTR_FAVORITE,
     ATTR_INCLUDE_RECORDING,
     ATTR_LABEL,
+    ATTR_NAME,
     ATTR_PLAYBACK_FACTOR,
     ATTR_PTZ_ACTION,
     ATTR_PTZ_ARGUMENT,
@@ -68,7 +74,20 @@ from .const import (
 )
 from .views import get_frigate_instance_id_for_config_entry
 
+try:
+    from homeassistant.components.camera import (  # type: ignore[attr-defined,unused-ignore]
+        CameraEntityCapabilities,
+    )
+except (
+    ImportError
+):  # pragma: no cover  # Home Assistant < 2026.11 has no two-way audio.
+    CameraEntityCapabilities = None  # type: ignore[assignment,misc,unused-ignore]
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# How long to wait before checking a go2rtc stream for two-way audio again
+# when the last check failed or go2rtc couldn't probe every source.
+TWO_WAY_AUDIO_RETRY_SECONDS = 300
 
 
 async def async_setup_entry(
@@ -99,7 +118,7 @@ async def async_setup_entry(
             for cam_name, camera_config in frigate_config["cameras"].items()
         ]
         + (
-            [birdseye_type(entry, frigate_client)]
+            [birdseye_type(entry, frigate_client, frigate_config)]
             if frigate_config.get("birdseye", {}).get("restream", False)
             else []
         )
@@ -113,6 +132,7 @@ async def async_setup_entry(
             vol.Required(ATTR_PLAYBACK_FACTOR, default="realtime"): str,
             vol.Required(ATTR_START_TIME): str,
             vol.Required(ATTR_END_TIME): str,
+            vol.Optional(ATTR_NAME, default=None): vol.Any(str, None),
         },
         SERVICE_EXPORT_RECORDING,
     )
@@ -153,6 +173,55 @@ async def async_setup_entry(
     )
 
 
+def _latest_frame_query(
+    frigate_config: dict[str, Any], height: int | None
+) -> dict[str, int]:
+    """Get the query parameters to request latest.jpg at the given height."""
+    if height is None or height <= 0:
+        return {}
+    # Frigate 0.15 renamed the "h" parameter to "height".
+    if verify_frigate_version(frigate_config, "0.15"):
+        return {"height": height}
+    return {"h": height}
+
+
+def _two_way_audio_from_stream(stream: Any) -> bool | None:
+    """Return whether a go2rtc stream can send audio to the camera.
+
+    A producer with an "audio, sendonly" media is a backchannel, such as an
+    isapi:// or onvif:// source. The Frigate UI uses the same check for its
+    two-way talk button. Returns None when go2rtc couldn't probe every
+    source, so the answer isn't known yet.
+    """
+    if not isinstance(stream, dict) or not isinstance(
+        producers := stream.get("producers", []), list
+    ):
+        return None
+    probed = True
+    for producer in producers:
+        medias = producer.get("medias") if isinstance(producer, dict) else None
+        if not isinstance(medias, list):
+            probed = False
+            continue
+        if any(
+            isinstance(media, str) and "audio, sendonly" in media for media in medias
+        ):
+            return True
+    return False if probed else None
+
+
+def _frigate_version_at_least(stats: dict[str, Any] | None, version: str) -> bool:
+    """Return whether the Frigate server in the stats is at least a version."""
+    server_version = str(((stats or {}).get("service") or {}).get("version", ""))
+    try:
+        # Not >=, which is False for "0.14.0" and "0.14".
+        return not AwesomeVersion(server_version.split("-")[0]) < AwesomeVersion(
+            version
+        )
+    except AwesomeVersionCompareException:
+        return False
+
+
 class FrigateCamera(
     FrigateMQTTEntity, CoordinatorEntity[FrigateDataUpdateCoordinator], Camera
 ):
@@ -172,6 +241,7 @@ class FrigateCamera(
         camera_config: dict[str, Any],
     ) -> None:
         """Initialize a Frigate camera."""
+        self._set_entity_id("camera", cam_name)
         self._client = frigate_client
         self._client_id = frigate_client_id
         self._frigate_config = frigate_config
@@ -218,11 +288,9 @@ class FrigateCamera(
         # The device_class is used to filter out regular camera entities
         # from motion camera entities on selectors
         self._attr_device_class = DEVICE_CLASS_CAMERA
-        self._stream_source = None
-        self._attr_is_streaming = (
-            self._cam_name
-            in self._frigate_config.get("go2rtc", {}).get("streams", {}).keys()
-        )
+        self._stream_source: str | None = None
+        self._stream_name = self._get_stream_name()
+        self._attr_is_streaming = self._stream_name is not None
         self._attr_is_recording = self._camera_config.get("record", {}).get("enabled")
         self._attr_motion_detection_enabled = self._camera_config.get("motion", {}).get(
             "enabled"
@@ -252,8 +320,40 @@ class FrigateCamera(
                 )
             else:
                 self._stream_source = (
-                    f"rtsp://{URL(self._url).host}:8554/{self._cam_name}"
+                    f"rtsp://{URL(self._url).host}:8554/{self._stream_name}"
                 )
+
+    def _get_stream_name(self) -> str | None:
+        """Get the go2rtc stream name for this camera.
+
+        Checks live.streams from camera config first (prefer matching name,
+        fallback to first entry), then checks go2rtc.streams for camera name.
+        live.streams maps {friendly_name: go2rtc_stream_name}, so the stream
+        name is the dict value.
+        """
+        go2rtc_streams: dict[str, list[str]] = self._frigate_config.get(
+            "go2rtc", {}
+        ).get("streams", {})
+        live_streams: dict[str, str] = self._camera_config.get("live", {}).get(
+            "streams", {}
+        )
+
+        if live_streams:
+            stream_names = list(live_streams.values())
+            # Prefer a stream matching the camera name
+            for stream in stream_names:
+                if stream in go2rtc_streams and stream == self._cam_name:
+                    return stream
+            # Otherwise use the first stream in the dict
+            first_stream = stream_names[0]
+            if first_stream in go2rtc_streams:
+                return first_stream
+
+        # Fallback: check if camera name exists in go2rtc streams
+        if self._cam_name in go2rtc_streams:
+            return self._cam_name
+
+        return None
 
     @callback
     def _state_message_received(self, msg: ReceiveMessage) -> None:
@@ -273,10 +373,8 @@ class FrigateCamera(
         self._attr_is_on = decode_if_necessary(msg.payload) == "ON"
 
         if self._attr_is_on:
-            self._attr_is_streaming = (
-                self._cam_name
-                in self._frigate_config.get("go2rtc", {}).get("streams", {}).keys()
-            )
+            self._stream_name = self._get_stream_name()
+            self._attr_is_streaming = self._stream_name is not None
             self._attr_is_recording = self._camera_config.get("record", {}).get(
                 "enabled"
             )
@@ -320,10 +418,10 @@ class FrigateCamera(
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, self._cam_name)
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
-            "name": get_friendly_name(self._cam_name),
+            **get_frigate_via_device(self.hass, self._config_entry),
+            "name": get_frigate_friendly_name(self.frigate_config, self._cam_name),
             "model": self._get_model(),
-            "configuration_url": f"{self._url}/cameras/{self._cam_name}",
+            "configuration_url": f"{self._url}/#{self._cam_name}",
             "manufacturer": NAME,
         }
 
@@ -353,7 +451,7 @@ class FrigateCamera(
         image_url = str(
             URL(self._url)
             / f"api/{self._cam_name}/latest.jpg"
-            % ({"h": height} if height is not None and height > 0 else {})
+            % _latest_frame_query(self._frigate_config, height)
         )
 
         headers = await self._client.get_auth_headers()
@@ -408,15 +506,26 @@ class FrigateCamera(
         )
 
     async def export_recording(
-        self, playback_factor: str, start_time: str, end_time: str
+        self,
+        playback_factor: str,
+        start_time: str,
+        end_time: str,
+        name: str | None = None,
     ) -> None:
         """Export recording."""
-        await self._client.async_export_recording(
-            self._cam_name,
-            playback_factor,
-            datetime.datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S").timestamp(),
-            datetime.datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S").timestamp(),
-        )
+        try:
+            await self._client.async_export_recording(
+                self._cam_name,
+                playback_factor,
+                datetime.datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S").timestamp(),
+                datetime.datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S").timestamp(),
+                name=name,
+            )
+        except FrigateApiClientError as err:
+            raise ServiceValidationError(
+                f"Failed to export recording for {self._cam_name}: {err}. "
+                "This may occur if no recordings exist for the specified time range."
+            ) from err
 
     async def favorite_event(self, event_id: str, favorite: bool) -> None:
         """Favorite an event."""
@@ -465,9 +574,11 @@ class BirdseyeCamera(FrigateEntity, Camera):
         self,
         config_entry: ConfigEntry,
         frigate_client: FrigateApiClient,
+        frigate_config: dict[str, Any],
     ) -> None:
         """Initialize the birdseye camera."""
         self._client = frigate_client
+        self._frigate_config = frigate_config
         self._cam_name = "birdseye"
         FrigateEntity.__init__(self, config_entry)
         Camera.__init__(self)
@@ -483,6 +594,7 @@ class BirdseyeCamera(FrigateEntity, Camera):
             CONF_RTSP_URL_TEMPLATE, ""
         ).strip()
 
+        self._stream_source: str | None = None
         if streaming_template:
             # Can't use homeassistant.helpers.template as it requires hass which
             # is not available in the constructor, so use direct jinja2
@@ -510,7 +622,7 @@ class BirdseyeCamera(FrigateEntity, Camera):
             "identifiers": {
                 get_frigate_device_identifier(self._config_entry, "birdseye")
             },
-            "via_device": get_frigate_device_identifier(self._config_entry),
+            **get_frigate_via_device(self.hass, self._config_entry),
             "name": "Birdseye",
             "model": self._get_model(),
             "configuration_url": f"{self._url}/cameras/birdseye",
@@ -533,7 +645,7 @@ class BirdseyeCamera(FrigateEntity, Camera):
         image_url = str(
             URL(self._url)
             / f"api/{self._cam_name}/latest.jpg"
-            % ({"h": height} if height is not None and height > 0 else {})
+            % _latest_frame_query(self._frigate_config, height)
         )
 
         headers = await self._client.get_auth_headers()
@@ -546,22 +658,142 @@ class BirdseyeCamera(FrigateEntity, Camera):
         return self._stream_source
 
 
+async def _async_handle_webrtc_offer(
+    hass: HomeAssistant,
+    client: FrigateApiClient,
+    base_url: str,
+    stream_name: str,
+    offer_sdp: str,
+    send_message: WebRTCSendMessage,
+) -> None:
+    """Negotiate a WebRTC offer with Frigate's go2rtc endpoint."""
+    websession = async_get_clientsession(hass, verify_ssl=client.validate_ssl)
+    url = str(URL(base_url) / "api/go2rtc/webrtc" % {"src": stream_name})
+    payload = {"type": "offer", "sdp": offer_sdp}
+    try:
+        headers = await client.get_auth_headers()
+        async with async_timeout.timeout(30):
+            async with websession.post(url, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    detail = (await resp.text()).strip()[:200]
+                    _LOGGER.debug(
+                        "WebRTC offer for %s failed (HTTP %s): %s",
+                        stream_name,
+                        resp.status,
+                        detail,
+                    )
+                    raise HomeAssistantError(
+                        f"WebRTC offer for {stream_name} failed (HTTP {resp.status})"
+                    )
+                answer = await resp.json(content_type=None)
+    except TimeoutError as err:
+        raise HomeAssistantError(f"WebRTC offer for {stream_name} timed out") from err
+    except FrigateApiClientError as err:
+        raise HomeAssistantError(
+            f"WebRTC offer for {stream_name} failed to authenticate"
+        ) from err
+    except aiohttp.ClientError as err:
+        raise HomeAssistantError(
+            f"WebRTC offer for {stream_name} failed: {err}"
+        ) from err
+    except ValueError as err:
+        raise HomeAssistantError(
+            f"WebRTC offer for {stream_name} returned an invalid answer"
+        ) from err
+
+    if not isinstance(answer, dict) or not isinstance(answer.get("sdp"), str):
+        raise HomeAssistantError(
+            f"WebRTC offer for {stream_name} returned an invalid answer"
+        )
+    send_message(WebRTCAnswer(answer["sdp"]))
+
+
 class FrigateCameraWebRTC(FrigateCamera):
     """A Frigate camera with WebRTC support."""
+
+    _two_way_audio_known = False
+    _two_way_audio_checked_at: float | None = None
+    _two_way_audio_task: asyncio.Task[None] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Check for two-way audio once the camera is added."""
+        await super().async_added_to_hass()
+        self._async_check_two_way_audio()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop checking for two-way audio."""
+        if self._two_way_audio_task:
+            self._two_way_audio_task.cancel()
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Retry the two-way audio check, such as once the camera is online."""
+        self._async_check_two_way_audio()
+        super()._handle_coordinator_update()
+
+    @callback
+    def _async_check_two_way_audio(self) -> None:
+        """Start a two-way audio check unless it is known, running or not due."""
+        if (
+            CameraEntityCapabilities is None
+            or self._two_way_audio_known
+            or (self._two_way_audio_task and not self._two_way_audio_task.done())
+            or (
+                self._two_way_audio_checked_at is not None
+                and monotonic() - self._two_way_audio_checked_at
+                < TWO_WAY_AUDIO_RETRY_SECONDS
+            )
+            # go2rtc can't probe a camera that is off or offline.
+            or not self._attr_is_streaming
+            or not self.available
+            # The go2rtc stream that WebRTC offers use.
+            or not (stream_name := self._stream_name)
+            # Frigate 0.14 added two-way talk and the go2rtc stream API it uses.
+            or not _frigate_version_at_least(self.coordinator.data, "0.14")
+        ):
+            return
+        self._two_way_audio_checked_at = monotonic()
+        # go2rtc can take up to 35 seconds to probe, so don't block setup.
+        self._two_way_audio_task = self._config_entry.async_create_background_task(
+            self.hass,
+            self._async_update_two_way_audio(stream_name),
+            f"frigate_two_way_audio_{self._cam_name}",
+        )
+
+    async def _async_update_two_way_audio(self, stream_name: str) -> None:
+        """Declare two-way audio when the go2rtc stream has a backchannel.
+
+        WebRTC offers go to Frigate's go2rtc, which sends talkback audio to
+        the camera itself, so the stream is the only thing to check.
+        """
+        try:
+            stream = await self._client.async_get_go2rtc_stream(stream_name)
+        except FrigateApiClientError:
+            return
+        if (two_way_audio := _two_way_audio_from_stream(stream)) is None:
+            return
+        self._two_way_audio_known = True
+        self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+            two_way_audio=two_way_audio
+        )
 
     async def async_handle_async_webrtc_offer(
         self, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
     ) -> None:
         """Handle the WebRTC offer and return an answer."""
-        websession = async_get_clientsession(
-            self.hass, verify_ssl=self._client.validate_ssl
+        if not self._stream_name:
+            raise HomeAssistantError(
+                f"Camera {self._cam_name} has no go2rtc stream configured"
+            )
+        await _async_handle_webrtc_offer(
+            self.hass,
+            self._client,
+            self._url,
+            self._stream_name,
+            offer_sdp,
+            send_message,
         )
-        url = f"{self._url}/api/go2rtc/webrtc?src={self._cam_name}"
-        payload = {"type": "offer", "sdp": offer_sdp}
-        headers = await self._client.get_auth_headers()
-        async with websession.post(url, json=payload, headers=headers) as resp:
-            answer = await resp.json()
-            send_message(WebRTCAnswer(answer["sdp"]))
 
     async def async_on_webrtc_candidate(self, session_id: str, candidate: Any) -> None:
         """Ignore WebRTC candidates for Frigate cameras."""
@@ -575,15 +807,14 @@ class BirdseyeCameraWebRTC(BirdseyeCamera):
         self, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
     ) -> None:
         """Handle the WebRTC offer and return an answer."""
-        websession = async_get_clientsession(
-            self.hass, verify_ssl=self._client.validate_ssl
+        await _async_handle_webrtc_offer(
+            self.hass,
+            self._client,
+            self._url,
+            self._cam_name,
+            offer_sdp,
+            send_message,
         )
-        url = f"{self._url}/api/go2rtc/webrtc?src={self._cam_name}"
-        payload = {"type": "offer", "sdp": offer_sdp}
-        headers = await self._client.get_auth_headers()
-        async with websession.post(url, json=payload, headers=headers) as resp:
-            answer = await resp.json()
-            send_message(WebRTCAnswer(answer["sdp"]))
 
     async def async_on_webrtc_candidate(self, session_id: str, candidate: Any) -> None:
         """Ignore WebRTC candidates for Frigate cameras."""

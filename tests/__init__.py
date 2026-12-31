@@ -12,7 +12,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.frigate.const import DOMAIN
+from custom_components.frigate.const import CONF_VALIDATE_SSL, DOMAIN
 from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY, ConfigEntry
 from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant
@@ -48,6 +48,7 @@ TEST_SWITCH_FRONT_DOOR_IMPROVE_CONTRAST_ENTITY_ID = "switch.front_door_improve_c
 TEST_SWITCH_FRONT_DOOR_PTZ_AUTOTRACKER_ENTITY_ID = "switch.front_door_ptz_autotracker"
 
 TEST_SENSOR_CORAL_TEMPERATURE_ENTITY_ID = "sensor.frigate_apex_0_temperature"
+TEST_SENSOR_DETECTOR_TEMPERATURE_ENTITY_ID = "sensor.frigate_cpu1_temperature"
 TEST_SENSOR_GPU_LOAD_ENTITY_ID = "sensor.frigate_nvidia_geforce_rtx_3050_gpu_load"
 TEST_SENSOR_STEPS_ALL_ENTITY_ID = "sensor.steps_all_count"
 TEST_SENSOR_STEPS_ALL_ACTIVE_ENTITY_ID = "sensor.steps_all_active_count"
@@ -70,18 +71,31 @@ TEST_SENSOR_FRONT_DOOR_SKIPPED_FPS_ENTITY_ID = "sensor.front_door_skipped_fps"
 TEST_SENSOR_FRONT_DOOR_SOUND_LEVEL_ID = "sensor.front_door_sound_level"
 TEST_SENSOR_FRONT_DOOR_RECOGNIZED_FACE = "sensor.front_door_last_recognized_face"
 TEST_SENSOR_FRONT_DOOR_RECOGNIZED_PLATE = "sensor.front_door_last_recognized_plate"
+TEST_SENSOR_FRONT_DOOR_COLOR_CLASSIFICATION = "sensor.front_door_color_classification"
+TEST_SENSOR_FRONT_DOOR_PERSON_CLASSIFIER_OBJECT_CLASSIFICATION = (
+    "sensor.front_door_person_classifier_object_classification"
+)
+TEST_SENSOR_FRONT_DOOR_REVIEW_STATUS = "sensor.front_door_review_status"
 TEST_SENSOR_FRIGATE_STATUS_ENTITY_ID = "sensor.frigate_status"
 TEST_SENSOR_FRIGATE_UPTIME_ENTITY_ID = "sensor.frigate_uptime"
+TEST_SENSOR_GLOBAL_FACE_BOB = "sensor.frigate_bob_last_camera"
+TEST_SENSOR_GLOBAL_PLATE_ABC123 = "sensor.frigate_abc123_last_camera"
+TEST_SENSOR_GLOBAL_CLASSIFICATION_DELIVERY_PERSON = (
+    "sensor.frigate_delivery_person_last_camera"
+)
+TEST_SENSOR_GLOBAL_CLASSIFICATION_RED_SHIRT = "sensor.frigate_red_shirt_last_camera"
 TEST_UPDATE_FRIGATE_CONTAINER_ENTITY_ID = "update.frigate_server"
 
-TEST_SERVER_VERSION = "0.14.1-f4f3cfa"
+TEST_SELECT_PROFILE_ENTITY_ID = "select.frigate_profile"
+
+TEST_SERVER_VERSION = "0.18.0"
 TEST_CONFIG_ENTRY_ID = "74565ad414754616000674c87bdc876c"
 TEST_URL = "http://example.com"
 TEST_USERNAME = "secret_username"
 TEST_PASSWORD = "secret_password"
 TEST_FRIGATE_INSTANCE_ID = "frigate_client_id"
 TEST_CONFIG = {
-    "version": "0.16-0",
+    "version": "0.18-0",
     "cameras": {
         "front_door": {
             "best_image_timeout": 60,
@@ -126,6 +140,7 @@ TEST_CONFIG = {
                 "timestamp": True,
             },
             "name": "front_door",
+            "friendly_name": "Front Doorbell",
             "objects": {
                 "filters": {
                     "person": {
@@ -160,7 +175,7 @@ TEST_CONFIG = {
                 "timestamp": False,
             },
             "width": 1920,
-            "zones": {"steps": {}},
+            "zones": {"steps": {"friendly_name": "Back Steps"}},
         },
     },
     "clips": {
@@ -179,6 +194,10 @@ TEST_CONFIG = {
     "logger": {"default": "INFO", "logs": {}},
     "lpr": {
         "enabled": True,
+        "known_plates": {
+            "ABC123": "Test Car",
+            "XYZ789": "Another Car",
+        },
     },
     "model": {
         "height": 320,
@@ -209,8 +228,32 @@ TEST_CONFIG = {
         "topic_prefix": "frigate",
         "user": None,
     },
+    "profiles": {
+        "away": {
+            "friendly_name": "Away",
+        },
+        "home": {
+            "friendly_name": "Home",
+        },
+    },
     "snapshots": {"retain": {"default": 10, "objects": {}}},
     "go2rtc": {"streams": {"front_door": "rtsp://rtsp:password@cam-front-door/live"}},
+    "classification": {
+        "custom": {
+            "color": {
+                "state_config": {
+                    "cameras": {"front_door": {"crop": [0, 0.25, 0.172, 0.555]}}
+                }
+            },
+            "person_classifier": {
+                "threshold": 0.8,
+                "object_config": {
+                    "objects": ["person"],
+                    "classification_type": "sub_label",
+                },
+            },
+        }
+    },
 }
 TEST_STATS = {
     "cameras": {
@@ -371,6 +414,11 @@ def create_mock_frigate_client() -> AsyncMock:
     mock_client.async_get_config = AsyncMock(return_value=TEST_CONFIG)
     mock_client.async_get_event_summary = AsyncMock(return_value=TEST_EVENT_SUMMARY)
     mock_client.async_get_version = AsyncMock(return_value=TEST_SERVER_VERSION)
+    mock_client.async_get_faces = AsyncMock(return_value=["bob", "alice"])
+    mock_client.async_get_go2rtc_stream = AsyncMock(return_value={})
+    mock_client.async_get_classification_model_classes = AsyncMock(
+        return_value=["delivery_person", "red_shirt"]
+    )
     return mock_client
 
 
@@ -380,12 +428,13 @@ def create_mock_frigate_config_entry(
     options: dict[str, Any] | None = None,
     entry_id: str | None = TEST_CONFIG_ENTRY_ID,
     title: str | None = TEST_URL,
+    validate_ssl: bool = True,
 ) -> MockConfigEntry:
     """Add a test config entry."""
     config_entry: MockConfigEntry = MockConfigEntry(
         entry_id=entry_id,
         domain=DOMAIN,
-        data=data or {CONF_URL: TEST_URL},
+        data=data or {CONF_URL: TEST_URL, CONF_VALIDATE_SSL: validate_ssl},
         title=title,
         options=options or {},
         version=2,

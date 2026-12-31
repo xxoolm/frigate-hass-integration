@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import logging
 import socket
@@ -15,10 +16,30 @@ from yarl import URL
 from homeassistant.auth import jwt_wrapper
 
 TIMEOUT = 10
+REVIEW_SUMMARIZE_TIMEOUT = 60
+# Frigate waits up to 35 seconds for go2rtc to probe every stream source.
+GO2RTC_STREAM_TIMEOUT = 40
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 HEADERS = {"Content-type": "application/json; charset=UTF-8"}
+
+# Authentication modes for reaching Frigate:
+# - AUTH_MODE_LOGIN (default): Frigate's native JWT login via POST /api/login
+#   using the username/password.
+# - AUTH_MODE_BASIC: send a Basic Authorization header built from the
+#   username/password on every request, for reverse proxies that perform HTTP
+#   Basic Auth in front of Frigate (Frigate's own login is never called).
+# - AUTH_MODE_BEARER: send a Bearer Authorization header with the password as
+#   a static token on every request, for reverse proxies that expect a static
+#   bearer token (the username is ignored in this mode).
+AUTH_MODE_LOGIN = "login"
+AUTH_MODE_BASIC = "basic"
+AUTH_MODE_BEARER = "bearer"
+AUTH_MODES = (AUTH_MODE_LOGIN, AUTH_MODE_BASIC, AUTH_MODE_BEARER)
+
+# The auth modes intended for a reverse proxy in front of Frigate.
+PROXY_AUTH_MODES = (AUTH_MODE_BASIC, AUTH_MODE_BEARER)
 
 # ==============================================================================
 # Please do not add HomeAssistant specific imports/functionality to this module,
@@ -41,6 +62,7 @@ class FrigateApiClient:
         username: str | None = None,
         password: str | None = None,
         validate_ssl: bool = True,
+        auth_mode: str = AUTH_MODE_LOGIN,
     ) -> None:
         """Construct API Client."""
         self._host = host
@@ -49,6 +71,17 @@ class FrigateApiClient:
         self._password = password
         self._token_data: dict[str, Any] = {}
         self.validate_ssl = validate_ssl
+        # See the AUTH_MODE_* constants for the semantics of each mode.
+        self._auth_mode = auth_mode
+        # Precomputed Authorization header value for the proxy auth modes,
+        # or None if the required credentials are not configured (in which
+        # case no Authorization header is sent).
+        self._proxy_auth_header: str | None = None
+        if auth_mode == AUTH_MODE_BASIC and username and password:
+            credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
+            self._proxy_auth_header = f"Basic {credentials}"
+        elif auth_mode == AUTH_MODE_BEARER and password:
+            self._proxy_auth_header = f"Bearer {password}"
 
     async def async_get_version(self) -> str:
         """Get data from the API."""
@@ -66,6 +99,21 @@ class FrigateApiClient:
             await self.api_wrapper("get", str(URL(self._host) / "api/stats")),
         )
 
+    async def async_get_event(
+        self,
+        event_id: str,
+        decode_json: bool = True,
+    ) -> dict[str, Any]:
+        """Get a single event by ID from the API."""
+        return cast(
+            dict[str, Any],
+            await self.api_wrapper(
+                "get",
+                str(URL(self._host) / f"api/events/{event_id}"),
+                decode_json=decode_json,
+            ),
+        )
+
     async def async_get_events(
         self,
         cameras: list[str] | None = None,
@@ -78,6 +126,7 @@ class FrigateApiClient:
         has_clip: bool | None = None,
         has_snapshot: bool | None = None,
         favorites: bool | None = None,
+        sort: str | None = None,
         decode_json: bool = True,
     ) -> list[dict[str, Any]]:
         """Get data from the API."""
@@ -93,6 +142,7 @@ class FrigateApiClient:
             "has_snapshot": int(has_snapshot) if has_snapshot is not None else None,
             "include_thumbnails": 0,
             "favorites": int(favorites) if favorites is not None else None,
+            "sort": sort,
         }
 
         return cast(
@@ -105,6 +155,60 @@ class FrigateApiClient:
                     % {k: v for k, v in params.items() if v is not None}
                 ),
                 decode_json=decode_json,
+            ),
+        )
+
+    async def async_get_reviews(
+        self,
+        cameras: list[str] | None = None,
+        labels: list[str] | None = None,
+        zones: list[str] | None = None,
+        severity: str | None = None,
+        after: float | None = None,
+        before: float | None = None,
+        limit: int | None = None,
+        reviewed: bool | None = None,
+        sort: str | None = None,
+        decode_json: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Get review items from the API."""
+        params = {
+            "cameras": ",".join(cameras) if cameras else None,
+            "labels": ",".join(labels) if labels else None,
+            "zones": ",".join(zones) if zones else None,
+            "severity": severity,
+            "after": after,
+            "before": before,
+            "limit": limit,
+            "reviewed": int(reviewed) if reviewed is not None else None,
+            "sort": sort,
+        }
+
+        return cast(
+            list[dict[str, Any]],
+            await self.api_wrapper(
+                "get",
+                str(
+                    URL(self._host)
+                    / "api/review"
+                    % {k: v for k, v in params.items() if v is not None}
+                ),
+                decode_json=decode_json,
+            ),
+        )
+
+    async def async_set_reviews_viewed(
+        self,
+        ids: list[str],
+        viewed: bool = True,
+    ) -> dict[str, Any]:
+        """Mark reviews as viewed/unviewed."""
+        return cast(
+            dict[str, Any],
+            await self.api_wrapper(
+                "post",
+                str(URL(self._host) / "api/reviews/viewed"),
+                data={"ids": ids, "reviewed": viewed},
             ),
         )
 
@@ -142,6 +246,50 @@ class FrigateApiClient:
             await self.api_wrapper("get", str(URL(self._host) / "api/config")),
         )
 
+    async def async_get_go2rtc_stream(self, stream_name: str) -> dict[str, Any]:
+        """Get a go2rtc stream, including the media of each producer."""
+        return cast(
+            dict[str, Any],
+            await self.api_wrapper(
+                "get",
+                str(URL(self._host) / "api/go2rtc/streams" / stream_name),
+                timeout=GO2RTC_STREAM_TIMEOUT,
+            ),
+        )
+
+    async def async_get_faces(self) -> list[str]:
+        """Get list of known faces."""
+        try:
+            result = await self.api_wrapper(
+                "get", str(URL(self._host) / "api/faces"), decode_json=True
+            )
+
+            if isinstance(result, dict):
+                return [name for name in result.keys() if name != "train"]
+
+            return []
+        except FrigateApiClientError:
+            return []
+
+    async def async_get_classification_model_classes(
+        self, model_name: str
+    ) -> list[str]:
+        """Get list of classification classes for a model."""
+        try:
+            result = await self.api_wrapper(
+                "get",
+                str(URL(self._host) / f"api/classification/{model_name}/dataset"),
+                decode_json=True,
+            )
+
+            if isinstance(result, dict) and "categories" in result:
+                categories = result["categories"]
+                if isinstance(categories, dict):
+                    return [name for name in categories.keys() if name != "none"]
+            return []
+        except FrigateApiClientError:
+            return []
+
     async def async_get_ptz_info(
         self,
         camera: str,
@@ -175,6 +323,7 @@ class FrigateApiClient:
         playback_factor: str,
         start_time: float,
         end_time: float,
+        name: str | None = None,
         decode_json: bool = True,
     ) -> dict[str, Any] | str:
         """Export recording."""
@@ -184,7 +333,7 @@ class FrigateApiClient:
                 URL(self._host)
                 / f"api/export/{camera}/start/{start_time}/end/{end_time}"
             ),
-            data={"playback": playback_factor},
+            data={"playback": playback_factor, "name": name},
             decode_json=decode_json,
         )
         return cast(dict[str, Any], result) if decode_json else result
@@ -262,6 +411,49 @@ class FrigateApiClient:
             ),
         )
 
+    async def async_review_summarize(
+        self,
+        start_time: float,
+        end_time: float,
+        decode_json: bool = True,
+    ) -> dict[str, Any] | str:
+        """Get review summary for a time period."""
+        result = await self.api_wrapper(
+            "post",
+            str(
+                URL(self._host)
+                / f"api/review/summarize/start/{start_time}/end/{end_time}"
+            ),
+            decode_json=decode_json,
+            timeout=REVIEW_SUMMARIZE_TIMEOUT,
+        )
+        return cast(dict[str, Any], result) if decode_json else result
+
+    async def async_chat_completion(
+        self,
+        query: str,
+        camera_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a chat completion request to Frigate."""
+        data: dict[str, Any] = {
+            "messages": [{"role": "user", "content": query}],
+            "max_tool_iterations": 5,
+            "stream": False,
+            "enable_thinking": False,
+        }
+        if camera_name:
+            data["include_live_image"] = camera_name
+
+        return cast(
+            dict[str, Any],
+            await self.api_wrapper(
+                "post",
+                str(URL(self._host) / "api/chat/completion"),
+                data=data,
+                timeout=REVIEW_SUMMARIZE_TIMEOUT,
+            ),
+        )
+
     async def _get_token(self) -> None:
         """
         Obtain a new JWT token using the provided username and password.
@@ -313,9 +505,18 @@ class FrigateApiClient:
 
     async def get_auth_headers(self) -> dict[str, str]:
         """
-        Get headers for API requests, including the JWT token if available.
-        Ensures that the token is refreshed if needed.
+        Get headers for API requests, based on the configured auth mode.
+
+        In the proxy auth modes (AUTH_MODE_BASIC/AUTH_MODE_BEARER) a static
+        Authorization header is returned and Frigate's native login is never
+        called. In AUTH_MODE_LOGIN (default) the JWT token obtained via
+        Frigate's native login is included, refreshing it if needed.
         """
+        if self._auth_mode in PROXY_AUTH_MODES:
+            if self._proxy_auth_header:
+                return {"Authorization": self._proxy_auth_header}
+            return {}
+
         headers = {}
 
         if self._username and self._password:
@@ -334,6 +535,7 @@ class FrigateApiClient:
         headers: dict | None = None,
         decode_json: bool = True,
         is_login_request: bool = False,
+        timeout: int | None = None,
     ) -> Any:
         """Get information from the API."""
         if data is None:
@@ -345,7 +547,8 @@ class FrigateApiClient:
             headers.update(await self.get_auth_headers())
 
         try:
-            async with async_timeout.timeout(TIMEOUT):
+            timeout_value = timeout if timeout is not None else TIMEOUT
+            async with async_timeout.timeout(timeout_value):
                 func = getattr(self._session, method)
                 if func:
                     response = await func(
